@@ -33,6 +33,10 @@ SensorStatus Sensor::getSensorState() {
 
 void Sensor::setAcceleration(Vector3 a) {
 	acceleration = a;
+
+	// step mounting fix
+	inverseSensorOffset.sandwich(acceleration);
+	
 	newAcceleration = true;
 }
 
