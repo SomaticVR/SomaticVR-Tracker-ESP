@@ -44,6 +44,12 @@ void USBPDMonitor::setup() {
 	update();
 }
 
+void USBPDMonitor::reinit() {
+	m_Logger.info("Power arrived after startup: restarting USB PD negotiation");
+	device = PD_UFP_c();
+	device.init(m_Pin, PD_POWER_OPTION_MAX_12V);
+}
+
 void USBPDMonitor::update() {
 	if (isSetup) {
 		// m_Logger.info("PD LOOP");

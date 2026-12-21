@@ -46,6 +46,10 @@ private:
 	unsigned long m_LastUpdate = 0;
 
 	bool isSetup = false;
+	bool m_PowerWasGood = false;
+		bool m_SeenNoPower = false;
+	unsigned long m_LastPDReinit = 0;
+		uint8_t m_PDRetriesLeft = 0;
 	uint8_t m_addr;
 	uint8_t m_Pin;
 

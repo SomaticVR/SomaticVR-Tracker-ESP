@@ -38,6 +38,10 @@ public:
 
 	void update();
 
+	void reinit();
+
+	uint16_t getVoltage() { return device.get_voltage(); }
+
 private:
 	// FXL6408 device;
 	uint8_t m_CurrentCount = 0;
