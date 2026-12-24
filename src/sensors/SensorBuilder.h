@@ -216,7 +216,7 @@ public:
 			AccessInterface,
 			// SoftFusionLSM6DS3TRC,
 			// SoftFusionICM42688,
-			SoftFusionBMI270,
+			// SoftFusionBMI270,
 			SoftFusionLSM6DSV,
 			SoftFusionLSM6DSO,
 			SoftFusionLSM6DSR,

@@ -95,8 +95,8 @@ SensorBuilder::buildSensorDynamically(SensorTypeID type, SensorDefinition sensor
 		//	return buildSensor<SoftFusionICM42688>(
 		//		sensorDef
 		//	);
-		case SensorTypeID::BMI270:
-			return buildSensor<SoftFusionBMI270>(sensorDef);
+		// case SensorTypeID::BMI270:
+		//	return buildSensor<SoftFusionBMI270>(sensorDef);
 		// case SensorTypeID::LSM6DS3TRC:
 		//	return buildSensor<SoftFusionLSM6DS3TRC>(
 		//		sensorDef
