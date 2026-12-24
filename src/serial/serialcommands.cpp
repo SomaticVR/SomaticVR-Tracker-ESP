@@ -357,9 +357,17 @@ void cmdGet(CmdParser* parser) {
 			wifiProvisioning.stopProvisioning();
 		}
 
-		WiFi.scanNetworks();
-
-		int scanRes = WiFi.scanComplete();
+		// disconnect() returns before the radio has stopped connecting, and a
+		// scan started in that window fails. Try again instead of giving up.
+		const uint8_t scanAttempts = 5;
+		const unsigned long scanRetryDelayMillis = 200;
+		int scanRes = WIFI_SCAN_FAILED;
+		for (uint8_t attempt = 0; attempt < scanAttempts && scanRes < 0; attempt++) {
+			if (attempt > 0) {
+				delay(scanRetryDelayMillis);
+			}
+			scanRes = WiFi.scanNetworks();
+		}
 		if (scanRes >= 0) {
 			logger.info("[WSCAN] Found %d networks:", scanRes);
 			for (int i = 0; i < scanRes; i++) {
