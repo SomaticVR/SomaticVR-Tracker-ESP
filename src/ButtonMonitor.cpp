@@ -75,6 +75,7 @@ void ButtonMonitor::update() {
 					}
 					m_Logger.info("Entering Full Off");
 					ledManager.off();
+					chargerMonitor.stopFeedingNextTracker();
 					chargerMonitor.turnFETOff();
 					powerLatch.set(false);
 					// Deep sleep for the max uint32 amount of time, effectively a

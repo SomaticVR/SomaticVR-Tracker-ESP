@@ -24,274 +24,295 @@
 #include "ChargerMonitor.h"
 
 #include "GlobalVars.h"
-#include "status/Status.h"
 #include "USBPDMonitor.h"
+#include "status/Status.h"
 
 extern SlimeVR::USBPDMonitor usbPDMonitor;
 
 namespace SlimeVR {
-// Sets the charger's recharge threshold to 300 mV below the charge voltage
-// (REG04 bit 0). The chip default is 100 mV. The library has no call for
-// this, so the register is read and written directly.
-static bool setRechargeThreshold300mV() {
-	Wire.beginTransmission(0x6B);
-	Wire.write(0x04);
-	if (Wire.endTransmission(true) != 0) {
-		return false;
-	}
-	if (Wire.requestFrom(static_cast<uint16_t>(0x6B), static_cast<uint8_t>(1), true)
-		!= 1) {
-		return false;
-	}
-	uint8_t value = Wire.read();
+namespace {
+// Charger settings; change values here, not in the code below.
+constexpr float inputCurrentLimitAmps = 1.5f;
+constexpr float inputVoltageLimitVolts = 4.36f;
+constexpr float minimumSystemVolts = 3.3f;
+constexpr float chargeVolts = 4.2f;
+constexpr float chargeCurrentAmps = 1.0f;
+// full tracker starts a top-up charge only after dropping
+// this far below the charge voltage.
+constexpr float rechargeThresholdVolts = 0.3f;
+constexpr int thermalRegulationCelsius = 60;
 
-	Wire.beginTransmission(0x6B);
-	Wire.write(0x04);
-	Wire.write(value | 0x01);
-	return Wire.endTransmission(true) == 0;
-}
+constexpr unsigned long pollIntervalMillis = 250;
+constexpr unsigned long settingsRetryMillis = 2000;
+// After start-up every tracker feeds the one above it in the stack
+// for this long, so all wake up before charging starts at the bottom.
+constexpr unsigned long stackWakeMillis = 5000;
+// Power counts as lost only after this many polls in a row.
+constexpr uint8_t pollsToConfirmPowerLoss = 3;
+// A charger that cannot be read for this many polls is treated as blocked.
+constexpr uint8_t failedPollsBeforeBlocked = 20;
+// A tracker that has power but is not charging after this long is blocked
+// (battery too hot or cold, timer expired) and lets the stack carry on.
+constexpr unsigned long blockedAfterMillis = 15000;
+
+// Stack policy: a tracker feeds the one above it once it has finished.
+// These two decide the cases the old code got stuck in.
+constexpr bool keepFeedingDuringTopUp = true;
+constexpr bool feedWhenBlocked = true;
+
+constexpr unsigned long usbPdRestartIntervalMillis = 3000;
+constexpr uint8_t usbPdRestartLimit = 3;
+constexpr uint16_t usbPdFiveVolts = 100;  // in 50 mV units
+
+// System status register
+constexpr int powerGoodBit = 0x04;
+constexpr int chargeStateMask = 0x30;
+// Fault register
+constexpr int chargeFaultMask = 0x30;
+constexpr int batteryOverVoltageBit = 0x08;
+constexpr int temperatureFaultMask = 0x07;
+}  // namespace
 
 void ChargerMonitor::setup() {
 	m_Logger.info("Setting up Charger interface...");
-	pinMode(m_Pin, INPUT_PULLUP);
+	pinMode(m_InterruptPin, INPUT_PULLUP);
 	pinMode(PIN_CHRG_DONE, OUTPUT);
+	digitalWrite(PIN_CHRG_DONE, LOW);
 
-	if (!PMIC.begin()) {
-		isSetup = false;
-		m_Logger.warn("Failed to initialize PMIC!");
-	} else {
-		isSetup = true;
+	// Charging stays off while the stack wakes up
+	m_SettingsApplied = applySettings(false);
+	m_LastSettingsAttempt = millis();
+	if (!m_SettingsApplied) {
+		m_Logger.warn("Charger setup failed, will retry");
 	}
-
-	// Set the input current limit to 2 A and the overload input voltage to 3.88 V
-	if (!PMIC.setInputCurrentLimit(1.5)) {
-		isSetup = false;
-		m_Logger.warn("Error in set input current limit");
-	}
-
-	if (!PMIC.setInputVoltageLimit(4.36)) {
-		isSetup = false;
-		m_Logger.warn("Error in set input voltage limit");
-	}
-
-	// set the minimum voltage used to feeding the module embed on Board
-	if (!PMIC.setMinimumSystemVoltage(3.3)) {
-		isSetup = false;
-		m_Logger.warn("Error in set minimum system volage");
-	}
-
-	// Set the desired charge voltage to 4.2 V
-	if (!PMIC.setChargeVoltage(4.2)) {
-		isSetup = false;
-		m_Logger.warn("Error in set charge volage");
-	}
-
-	// Recharge only when the battery falls 300 mV below the charge voltage
-	// (default is 100 mV), so a full tracker tops up less often.
-	if (!setRechargeThreshold300mV()) {
-		m_Logger.warn("Error in set recharge threshold");
-	} else {
-		m_Logger.info("Recharge threshold set to 300 mV");
-	}
-
-	// Set the max die temperature for thermal current regulation in deg C
-	// only works for 60, 80, 100, 120 degrees C
-	if (!PMIC.setThermalRegulationTemperature(60)) {
-		isSetup = false;
-		m_Logger.warn("Error in set thermal regulation");
-	}
-	// Set the charge current to 1000 mA
-	// the charge current should be defined as maximum at (C for hour)/1h
-	// to avoid battery explosion (for example for a 750 mAh battery set to 0.750 A)
-	if (!PMIC.setChargeCurrent(1.0)) {
-		isSetup = false;
-		m_Logger.warn("Error in set charge current");
-	}
-
-	if (!PMIC.disableCharge()) {
-		isSetup = false;
-		m_Logger.warn("Error disabling Charge mode");
-	}
-
-	if (!PMIC.disableWatchdog()) {
-		isSetup = false;
-		m_Logger.warn("Error disabling Watchdog");
-	}
-
-	if (!isSetup) {
-		isSetup = false;
-		m_Logger.warn("Charger Setup Failed");
-	}
-
-	statusManager.setStatus(Status::BATTERY_CHARGING, false);
-	statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, true);
-	digitalWrite(PIN_CHRG_DONE, HIGH);
 
 	// Do the initial pull of the state
-	update();
+	pollCharger(millis());
+}
+
+bool ChargerMonitor::applySettings(bool chargingAllowed) {
+	bool ok = PMIC.begin();
+	ok = ok && PMIC.setInputCurrentLimit(inputCurrentLimitAmps);
+	ok = ok && PMIC.setInputVoltageLimit(inputVoltageLimitVolts);
+	ok = ok && PMIC.setMinimumSystemVoltage(minimumSystemVolts);
+	ok = ok && PMIC.setChargeVoltage(chargeVolts);
+	ok = ok && PMIC.setRechargeThreshold(rechargeThresholdVolts);
+	ok = ok && PMIC.setThermalRegulationTemperature(thermalRegulationCelsius);
+	ok = ok && PMIC.setChargeCurrent(chargeCurrentAmps);
+	// Without this the charger falls back to its own defaults (2 A) after 40 s
+	ok = ok && PMIC.disableWatchdog();
+	// enableCharge() also turns charge termination on. 
+	// A charge started without it never reports done.
+	ok = ok && (chargingAllowed ? PMIC.enableCharge() : PMIC.disableCharge());
+	if (ok) {
+		m_ChargingAllowed = chargingAllowed;
+	}
+	return ok;
 }
 
 void ChargerMonitor::update() {
-	if (isSetup) {
-		unsigned long time = millis();
-		unsigned long diff = time - m_LastUpdate;
+	const unsigned long time = millis();
 
-		// Don't tick the ChargerManager *too* often, unless an Interrupt occurred
-		if ((diff < 250) || (digitalRead(PIN_CHARGER_INT) == LOW)
-			|| (time < POWERTESTSTARTUPTIME)) {
+	// NEVER leave the charger on its power-on defaults
+	if (!m_SettingsApplied && time - m_LastSettingsAttempt >= settingsRetryMillis) {
+		m_LastSettingsAttempt = time;
+		m_SettingsApplied = applySettings(time >= stackWakeMillis);
+		if (m_SettingsApplied) {
+			m_Logger.info("Charger settings applied");
+		}
+	}
+
+	if (time - m_LastPoll < pollIntervalMillis) {
+		return;
+	}
+	pollCharger(time);
+}
+
+void ChargerMonitor::pollCharger(unsigned long time) {
+	m_LastPoll = time;
+
+	const int systemStatus = PMIC.systemStatus();
+	if (systemStatus < 0) {
+		// A failed read says nothing about the power. Keep the last state.
+		if (m_FailedPolls < UINT8_MAX) {
+			m_FailedPolls++;
+		}
+		if (m_FailedPolls == failedPollsBeforeBlocked) {
+			m_Logger.warn("Charger is not answering");
+			m_SettingsApplied = false;
+		}
+		publish(time);
+		return;
+	}
+	m_FailedPolls = 0;
+
+	if (systemStatus & powerGoodBit) {
+		m_PollsWithoutPower = 0;
+		if (m_InputPower != InputPower::Present) {
+			inputPowerArrived(time);
+		}
+	} else if (m_InputPower == InputPower::Present) {
+		if (++m_PollsWithoutPower < pollsToConfirmPowerLoss) {
 			return;
 		}
-		
-		m_LastUpdate = time;
-		if (PMIC.isPowerGood() && time >= POWERTESTSTARTUPTIME) {
-			// Power has just appeared, or this is the first pass after boot.
-			// Re-apply the charge settings so termination is on, the same as
-			// a cold boot on the charger.
-			if (!m_PowerWasGood) {
-				m_PowerWasGood = true;
-				if (!PMIC.setInputCurrentLimit(1.5)) {
-					m_Logger.warn("Error in set input current limit on power good");
-				}
-				if (!PMIC.enableCharge()) {
-					m_Logger.warn("Error enabling Charge mode on power good");
-				}
-				m_Logger.info("Power good: charge settings re-applied");
+		inputPowerLost();
+	} else {
+		m_InputPower = InputPower::Absent;
+		m_RanWithoutPower = true;
+	}
 
-				// If the tracker was already running on battery when power
-				// arrived, allow up to 3 USB PD restarts (done just below).
-				if (m_SeenNoPower) {
-					m_SeenNoPower = false;
-					m_PDRetriesLeft = 3;
-					m_LastPDReinit = 0;
-				}
-			}
-			// USB PD: restart negotiation until it reports more than 5 V,
-			// at most 3 tries, 3 seconds apart. 100 means 5 V (50 mV units).
-			if (m_PDRetriesLeft > 0 && time - m_LastPDReinit > 3000) {
-				if (usbPDMonitor.getVoltage() > 100) {
-					m_PDRetriesLeft = 0;
-				} else {
-					m_PDRetriesLeft--;
-					m_LastPDReinit = time;
-					usbPDMonitor.reinit();
-				}
-			}
-
-
-			// getChargeFault() returns the charge fault state, the fault could be:
-			//   - Thermal shutdown: occurs if internal junction temperature exceeds
-			//     the preset limit;
-			//   - input over voltage: occurs if VBUS voltage exceeds 18 V;
-			//   - charge safety timer expiration: occurs if the charge timer expires.
-			switch (PMIC.getChargeFault()) {
-				case INPUT_OVER_VOLTAGE:
-					m_Logger.warn("Input over voltage fault occurred");
-					statusManager.setStatus(Status::BATTERY_CHARGING, false);
-					statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, false);
-					digitalWrite(PIN_CHRG_DONE, LOW);
-					break;
-				case THERMAL_SHUTDOWN:
-					m_Logger.warn("Thermal shutdown occurred");
-					statusManager.setStatus(Status::BATTERY_CHARGING, false);
-					statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, false);
-					digitalWrite(PIN_CHRG_DONE, LOW);
-					break;
-				case CHARGE_SAFETY_TIME_EXPIRED:
-					m_Logger.warn("Charge safety timer expired");
-					statusManager.setStatus(Status::BATTERY_CHARGING, false);
-					statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, false);
-					digitalWrite(PIN_CHRG_DONE, LOW);
-					break;
-				case NO_CHARGE_FAULT:
-					switch (PMIC.chargeStatus()) {
-						case NOT_CHARGING:
-							if (!PMIC.enableCharge()) {
-								m_Logger.warn("Error enabling Charge mode");
-								statusManager.setStatus(
-									Status::BATTERY_CHARGING,
-									false
-								);
-							} else {
-								statusManager.setStatus(Status::BATTERY_CHARGING, true);
-							}
-							statusManager.setStatus(
-								Status::BATTERY_CHARGE_COMPLETE,
-								false
-							);
-							digitalWrite(PIN_CHRG_DONE, LOW);
-							break;
-						case PRE_CHARGING:
-						case FAST_CHARGING:
-							statusManager.setStatus(Status::BATTERY_CHARGING, true);
-							statusManager.setStatus(
-								Status::BATTERY_CHARGE_COMPLETE,
-								false
-							);
-							digitalWrite(PIN_CHRG_DONE, LOW);
-							break;
-						case CHARGE_TERMINATION_DONE:
-							// if (!PMIC.disableCharge())
-							//     m_Logger.warn("Error disabling Charge mode");
-							statusManager.setStatus(Status::BATTERY_CHARGING, false);
-							statusManager.setStatus(
-								Status::BATTERY_CHARGE_COMPLETE,
-								true
-							);
-							digitalWrite(PIN_CHRG_DONE, HIGH);
-							break;
-						default:
-							statusManager.setStatus(Status::BATTERY_CHARGING, false);
-							statusManager.setStatus(
-								Status::BATTERY_CHARGE_COMPLETE,
-								false
-							);
-							digitalWrite(PIN_CHRG_DONE, LOW);
-							break;
-					}
-					break;
-				default:
-					break;
-			}
-		} else {
-			statusManager.setStatus(Status::BATTERY_CHARGING, false);
-			statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, false);
-			digitalWrite(PIN_CHRG_DONE, LOW);
-			m_PowerWasGood = false;
-			m_SeenNoPower = true;
-			m_PDRetriesLeft = 0;
+	if (m_InputPower == InputPower::Present) {
+		// Charging starts when the stack has had time to wake up
+		if (!m_ChargingAllowed && time >= stackWakeMillis && m_SettingsApplied) {
+			m_SettingsApplied = applySettings(true);
+			m_NotChargingSince = time;
 		}
-
-		// The isBatteryInOverVoltage() returns if battery over-voltage fault occurs.
-		// When battery over voltage occurs, the charger device immediately disables
-		// charge and sets the battery fault bit, in fault register, to high.
-		if (PMIC.isBatteryInOverVoltage()) {
-			m_Logger.warn("Error: battery over voltage fault");
-			statusManager.setStatus(Status::BATTERY_CHARGING, false);
-			statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, false);
-			digitalWrite(PIN_CHRG_DONE, LOW);
+		m_ChargeState = readChargeState(systemStatus, time);
+		if (m_ChargeState == ChargeState::Complete) {
+			m_CompletedSincePowerArrived = true;
 		}
+		retryUsbPdIfNeeded(time);
+	} else {
+		m_ChargeState = ChargeState::Idle;
+	}
 
-		int batTempfault = PMIC.hasBatteryTemperatureFault();
-		switch (batTempfault) {
-			case NO_TEMPERATURE_FAULT:
-				// m_Logger.warn("No temperature fault");
-				break;
-			case LOWER_THRESHOLD_TEMPERATURE_FAULT:
-				m_Logger.warn("Lower threshold Battery temperature fault");
-				break;
-			case HIGHER_THRESHOLD_TEMPERATURE_FAULT:
-				m_Logger.warn("Higher threshold Battery temperature fault");
-				break;
-			default:
-				break;
-		}
+	publish(time);
+}
+
+void ChargerMonitor::inputPowerArrived(unsigned long time) {
+	m_InputPower = InputPower::Present;
+	m_PollsWithoutPower = 0;
+	m_CompletedSincePowerArrived = false;
+	m_InputFault = false;
+	m_NotChargingSince = time;
+
+	// The charger resets its input limit when power is connected, and a
+	// tracker that was already running has charging switched off. Apply
+	// everything again, the same as a start on the charger.
+	m_SettingsApplied = applySettings(time >= stackWakeMillis);
+	m_LastSettingsAttempt = time;
+	m_Logger.info("Input power connected");
+
+	// USB PD was set up with nothing attached. Allow it a few restarts.
+	if (m_RanWithoutPower) {
+		m_RanWithoutPower = false;
+		m_PdRestartsLeft = usbPdRestartLimit;
+		m_LastPdRestart = time - usbPdRestartIntervalMillis;
 	}
 }
 
-void ChargerMonitor::turnFETOff() {
-	if (isSetup) {
-		PMIC.disableWatchdog();
-		PMIC.disableBATFET();
+void ChargerMonitor::inputPowerLost() {
+	m_InputPower = InputPower::Absent;
+	m_RanWithoutPower = true;
+	m_PdRestartsLeft = 0;
+	m_CompletedSincePowerArrived = false;
+	m_Logger.info("Input power removed");
+}
+
+ChargerMonitor::ChargeState
+ChargerMonitor::readChargeState(int systemStatus, unsigned long time) {
+	// First read: what happened since the last poll. Second: what is wrong now.
+	const int pastFaults = PMIC.faultStatus();
+	const int faults = PMIC.faultStatus();
+	if (pastFaults > 0 && pastFaults != faults) {
+		m_Logger.debug("Charger reported a passing fault: 0x%02x", pastFaults);
 	}
+	if (faults < 0) {
+		return m_ChargeState;
+	}
+
+	const int chargeFault = faults & chargeFaultMask;
+	const bool wasFaulted = m_ChargeState == ChargeState::Blocked;
+	if (chargeFault != NO_CHARGE_FAULT || (faults & batteryOverVoltageBit)) {
+		if (!wasFaulted) {
+			m_Logger.warn("Charger fault: 0x%02x", faults);
+		}
+		m_InputFault = chargeFault == INPUT_OVER_VOLTAGE;
+		return ChargeState::Blocked;
+	}
+	m_InputFault = false;
+
+	switch (systemStatus & chargeStateMask) {
+		case CHARGE_TERMINATION_DONE:
+			return ChargeState::Complete;
+		case PRE_CHARGING:
+		case FAST_CHARGING:
+			m_NotChargingSince = time;
+			return ChargeState::Charging;
+		default:
+			break;
+	}
+
+	// Power is good and the charger is idle
+	if (!m_ChargingAllowed) {
+		return ChargeState::Idle;
+	}
+	if (time - m_NotChargingSince < blockedAfterMillis) {
+		return ChargeState::Waiting;
+	}
+	if (!wasFaulted) {
+		m_Logger.warn(
+			"Not charging with power connected, temperature fault bits: 0x%02x",
+			faults & temperatureFaultMask
+		);
+	}
+	return ChargeState::Blocked;
+}
+
+bool ChargerMonitor::nextTrackerShouldBeFed(unsigned long time) const {
+	if (m_FailedPolls >= failedPollsBeforeBlocked) {
+		return feedWhenBlocked;
+	}
+	if (m_InputPower != InputPower::Present) {
+		return false;
+	}
+	if (time < stackWakeMillis) {
+		return true;
+	}
+	switch (m_ChargeState) {
+		case ChargeState::Complete:
+			return true;
+		case ChargeState::Blocked:
+			return feedWhenBlocked && !m_InputFault;
+		case ChargeState::Charging:
+		case ChargeState::Waiting:
+			return keepFeedingDuringTopUp && m_CompletedSincePowerArrived;
+		default:
+			return false;
+	}
+}
+
+void ChargerMonitor::retryUsbPdIfNeeded(unsigned long time) {
+	if (m_PdRestartsLeft == 0 || time - m_LastPdRestart < usbPdRestartIntervalMillis) {
+		return;
+	}
+	if (usbPDMonitor.getVoltage() > usbPdFiveVolts) {
+		m_PdRestartsLeft = 0;
+		return;
+	}
+	m_PdRestartsLeft--;
+	m_LastPdRestart = time;
+	usbPDMonitor.reinit();
+}
+
+void ChargerMonitor::publish(unsigned long time) {
+	const bool powered = m_InputPower == InputPower::Present;
+	const bool wakingStack = powered && time < stackWakeMillis;
+	const bool charging = powered && !wakingStack
+					   && (m_ChargeState == ChargeState::Charging
+						   || m_ChargeState == ChargeState::Waiting);
+	const bool complete
+		= powered && (wakingStack || m_ChargeState == ChargeState::Complete);
+
+	statusManager.setStatus(Status::BATTERY_CHARGING, charging);
+	statusManager.setStatus(Status::BATTERY_CHARGE_COMPLETE, complete);
+	digitalWrite(PIN_CHRG_DONE, nextTrackerShouldBeFed(time) ? HIGH : LOW);
+}
+
+void ChargerMonitor::stopFeedingNextTracker() { digitalWrite(PIN_CHRG_DONE, LOW); }
+
+void ChargerMonitor::turnFETOff() {
+	PMIC.disableWatchdog();
+	PMIC.disableBATFET();
 }
 }  // namespace SlimeVR

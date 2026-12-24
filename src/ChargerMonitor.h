@@ -26,13 +26,11 @@
 #include "globals.h"
 #include "logging/Logger.h"
 
-#define POWERTESTSTARTUPTIME 5000
-
 namespace SlimeVR {
 class ChargerMonitor {
 public:
-	ChargerMonitor(uint8_t pin)
-		: m_Pin(pin) {}
+	explicit ChargerMonitor(uint8_t interruptPin)
+		: m_InterruptPin(interruptPin) {}
 
 	void setup();
 
@@ -40,18 +38,46 @@ public:
 
 	void turnFETOff();
 
-private:
-	uint8_t m_CurrentCount = 0;
-	unsigned long m_Timer = 0;
-	unsigned long m_LastUpdate = 0;
+	// True once the charger has confirmed power on USB or the stack contacts
+	bool hasInputPower() const { return m_InputPower == InputPower::Present; }
 
-	bool isSetup = false;
-	bool m_PowerWasGood = false;
-		bool m_SeenNoPower = false;
-	unsigned long m_LastPDReinit = 0;
-		uint8_t m_PDRetriesLeft = 0;
-	uint8_t m_addr;
-	uint8_t m_Pin;
+	// Switches off the supply to the tracker stacked on top of this one.
+	// Call before the processor powers down or sleeps: the switch keeps its
+	// last state while the processor is off.
+	void stopFeedingNextTracker();
+
+private:
+	enum class InputPower : uint8_t { Unknown, Absent, Present };
+	enum class ChargeState : uint8_t { Idle, Waiting, Charging, Complete, Blocked };
+
+	bool applySettings(bool chargingAllowed);
+	void pollCharger(unsigned long time);
+	void inputPowerArrived(unsigned long time);
+	void inputPowerLost();
+	ChargeState readChargeState(int systemStatus, unsigned long time);
+	bool nextTrackerShouldBeFed(unsigned long time) const;
+	void retryUsbPdIfNeeded(unsigned long time);
+	void publish(unsigned long time);
+
+	uint8_t m_InterruptPin;
+
+	bool m_SettingsApplied = false;
+	unsigned long m_LastSettingsAttempt = 0;
+	unsigned long m_LastPoll = 0;
+
+	InputPower m_InputPower = InputPower::Unknown;
+	uint8_t m_PollsWithoutPower = 0;
+	uint8_t m_FailedPolls = 0;
+	bool m_RanWithoutPower = false;
+
+	ChargeState m_ChargeState = ChargeState::Idle;
+	bool m_ChargingAllowed = false;
+	bool m_CompletedSincePowerArrived = false;
+	bool m_InputFault = false;
+	unsigned long m_NotChargingSince = 0;
+
+	unsigned long m_LastPdRestart = 0;
+	uint8_t m_PdRestartsLeft = 0;
 
 	Logging::Logger m_Logger = Logging::Logger("ChargerMonitor");
 };

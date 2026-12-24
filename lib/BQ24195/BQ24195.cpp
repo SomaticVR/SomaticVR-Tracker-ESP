@@ -1168,10 +1168,6 @@ int PMICClass::hasBatteryTemperatureFault() {
         return DATA;
     }
 
-    if (!PMIC.disableOTG()) {
-        return -1;
-    }
-
     return DATA & 0x07;
 }
 
@@ -1287,6 +1283,25 @@ float PMICClass::getFastChargeTimerSetting(void) {
  * Input          : NONE
  * Return         : version number
  *******************************************************************************/
+int PMICClass::systemStatus() {
+    return readRegister(SYSTEM_STATUS_REGISTER);
+}
+
+int PMICClass::faultStatus() {
+    return readRegister(FAULT_REGISTER);
+}
+
+bool PMICClass::setRechargeThreshold(float voltsBelowChargeVoltage) {
+    int DATA = readRegister(CHARGE_VOLTAGE_CONTROL_REGISTER);
+
+    if (DATA == -1) {
+        return 0;
+    }
+
+    byte mask = DATA & 0xFE;
+    return writeRegister(CHARGE_VOLTAGE_CONTROL_REGISTER, mask | (voltsBelowChargeVoltage >= 0.2 ? 0x01 : 0x00));
+}
+
 byte PMICClass::getVersion() {
 
     int DATA = 0;

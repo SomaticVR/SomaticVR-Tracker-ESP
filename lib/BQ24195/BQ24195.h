@@ -83,6 +83,8 @@ class PMICClass {
     // Charge Voltage Control Register
     bool setChargeVoltage(float voltage);
     float getChargeVoltage();
+    // 0.1 or 0.3 V below the charge voltage
+    bool setRechargeThreshold(float voltsBelowChargeVoltage);
 
     // Charge Timer Control Register
     bool disableWatchdog(void);
@@ -100,6 +102,8 @@ class PMICClass {
     bool disableBatFaultINT();
 
     // System Status Register
+    // Raw register value, or -1 if the chip did not answer
+    int systemStatus();
     int USBmode();
     int chargeStatus();
     bool isBattConnected();
@@ -108,6 +112,10 @@ class PMICClass {
     bool canRunOnBattery();
 
     // Fault Register
+    // register value, or -1 if the chip did not answer; first read 
+    // reports what happened since the last one, a second reports
+    // what is wrong right now.
+    int faultStatus();
     bool isWatchdogExpired();
     int getChargeFault();
     bool isBatteryInOverVoltage();
