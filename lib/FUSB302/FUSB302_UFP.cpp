@@ -284,6 +284,21 @@ static FUSB302_ret_t FUSB302_read_cc_lvl(FUSB302_dev_t *dev, uint8_t * cc_value)
 	return FUSB302_SUCCESS;
 }
 
+/* retry CC level read after 100ms */
+#define CC_READ_ATTEMPTS 20
+
+static FUSB302_ret_t FUSB302_read_settled_cc_lvl(FUSB302_dev_t *dev, uint8_t * cc_value)
+{
+    FUSB302_ret_t ret = FUSB302_BUSY;
+    for (uint8_t attempt = 0; attempt < CC_READ_ATTEMPTS && ret != FUSB302_SUCCESS; attempt++) {
+        if (attempt > 0) {
+            dev->delay_ms(1);
+        }
+        ret = FUSB302_read_cc_lvl(dev, cc_value);
+    }
+    return ret;
+}
+
 static FUSB302_ret_t FUSB302_read_incoming_packet(FUSB302_dev_t *dev, FUSB302_event_t * events)
 {
     uint8_t len, b[3];
@@ -313,16 +328,16 @@ static FUSB302_ret_t FUSB302_state_unattached(FUSB302_dev_t *dev, FUSB302_event_
         REG_MEASURE = 49;
         REG_WRITE(ADDRESS_SWITCHES0, &REG_SWITCHES0, 3);
         dev->delay_ms(1);
-        while (FUSB302_read_cc_lvl(dev, &dev->cc1) != FUSB302_SUCCESS) {
-            dev->delay_ms(1);
+        if (FUSB302_read_settled_cc_lvl(dev, &dev->cc1) != FUSB302_SUCCESS) {
+            return FUSB302_BUSY;
         }
 
         /* read cc2 */
         REG_SWITCHES0 = PDWN1 | PDWN2 | MEAS_CC2;
         REG_WRITE(ADDRESS_SWITCHES0, &REG_SWITCHES0, 1);
         dev->delay_ms(1);
-        while (FUSB302_read_cc_lvl(dev, &dev->cc2) != FUSB302_SUCCESS) {
-            dev->delay_ms(1);
+        if (FUSB302_read_settled_cc_lvl(dev, &dev->cc2) != FUSB302_SUCCESS) {
+            return FUSB302_BUSY;
         }
 
         /* clear interrupt */
