@@ -144,8 +144,6 @@ void ChargerMonitor::update() {
 		
 		m_LastUpdate = time;
 		if (PMIC.isPowerGood() && time >= POWERTESTSTARTUPTIME) {
-			digitalWrite(PIN_ENABLE_LATCH, HIGH);
-
 			// Power has just appeared, or this is the first pass after boot.
 			// Re-apply the charge settings so termination is on, the same as
 			// a cold boot on the charger.

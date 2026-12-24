@@ -44,6 +44,9 @@ SlimeVR::LEDManager ledManager;
 #ifdef PIN_BUTTON_INPUT
 SlimeVR::ButtonMonitor buttonMonitor(PIN_BUTTON_INPUT);
 #endif
+#ifdef PIN_ENABLE_LATCH
+SlimeVR::PowerLatch powerLatch(PIN_ENABLE_LATCH);
+#endif
 
 SlimeVR::Status::StatusManager statusManager;
 SlimeVR::Configuration::Configuration configuration;
@@ -73,19 +76,13 @@ BatteryMonitor battery;
 TPSCounter tpsCounter;
 
 void setup() {
-	// For Somatic Orion, pull ENABLE_LATCH high first thing, so the button doesn't need
+	// For Somatic Orion, set ENABLE_LATCH first thing, so the button doesn't need
 	// to be held down any longer.
 #ifdef PIN_BUTTON_INPUT
 	buttonMonitor.setup();
 #endif
 #ifdef PIN_ENABLE_LATCH
-	gpio_hold_dis((gpio_num_t)PIN_ENABLE_LATCH);
-	pinMode(PIN_ENABLE_LATCH, OUTPUT);
-
-	// stay alive during fw update
-	digitalWrite(PIN_ENABLE_LATCH, buttonMonitor.isPressed() || esp_reset_reason() == ESP_RST_SW ? HIGH : LOW);
-
-	gpio_hold_en((gpio_num_t)PIN_ENABLE_LATCH);
+	powerLatch.begin(buttonMonitor.isPressed());
 #endif
 #ifdef PIN_IMU_ENABLE
 	pinMode(PIN_IMU_ENABLE, OUTPUT);
@@ -213,6 +210,9 @@ void loop() {
 	globalTimer.tick();
 	SerialCommands::update();
 	OTA::otaUpdate();
+#ifdef PIN_ENABLE_LATCH
+	powerLatch.update();
+#endif
 	chargerMonitor.update();
 	usbPDMonitor.update();
 	networkManager.update();

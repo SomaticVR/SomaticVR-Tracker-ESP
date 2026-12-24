@@ -25,6 +25,7 @@
 #include <arduino-timer.h>
 
 #include "ChargerMonitor.h"
+#include "PowerLatch.h"
 #include "batterymonitor.h"
 #include "configuration/Configuration.h"
 #include "network/connection.h"
@@ -46,3 +47,4 @@ extern BatteryMonitor battery;
 extern SlimeVR::WiFiNetwork wifiNetwork;
 extern SlimeVR::WifiProvisioning wifiProvisioning;
 extern SlimeVR::ChargerMonitor chargerMonitor;
+extern SlimeVR::PowerLatch powerLatch;
