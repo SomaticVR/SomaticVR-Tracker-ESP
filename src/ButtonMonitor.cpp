@@ -32,8 +32,8 @@
 namespace SlimeVR {
 void ButtonMonitor::setup() {
 	pinMode(m_Pin, INPUT);
-	// Do the initial pull of the state
-	update();
+	// prevent accidental switch-off until after release
+	m_WaitingForRelease = isPressed();
 }
 
 bool ButtonMonitor::isPressed() { return digitalRead(m_Pin) == HIGH; }
@@ -48,6 +48,11 @@ void ButtonMonitor::update() {
 	}
 
 	m_LastUpdate = time;
+
+	if (m_WaitingForRelease) {
+		m_WaitingForRelease = isPressed();
+		return;
+	}
 
 	// Advance stage
 	switch (m_CurrentState) {

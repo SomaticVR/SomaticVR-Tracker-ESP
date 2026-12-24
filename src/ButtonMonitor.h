@@ -48,6 +48,7 @@ private:
 	unsigned long m_PressedTime = 0;
 	ButtonState m_CurrentState = RELEASED;
 	unsigned long m_LastUpdate = 0;
+	bool m_WaitingForRelease = false;
 
 	uint8_t m_Pin;
 
