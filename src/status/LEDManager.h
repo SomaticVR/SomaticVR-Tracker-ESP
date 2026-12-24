@@ -28,37 +28,24 @@
 #include "../globals.h"
 #include "../logging/Logger.h"
 
-#define DEFAULT_LENGTH 300
-#define DEFAULT_GAP 500
-#define DEFAULT_INTERVAL 3000
-
-#define STANDBY_LENGTH DEFAULT_LENGTH
-#define IMU_ERROR_LENGTH DEFAULT_LENGTH
-#define IMU_ERROR_INTERVAL 1000
-#define IMU_ERROR_COUNT 5
-#define LOW_BATTERY_LENGTH DEFAULT_LENGTH
-#define LOW_BATTERY_INTERVAL 300
-#define LOW_BATTERY_COUNT 1
-#define WIFI_CONNECTING_LENGTH DEFAULT_LENGTH
-#define WIFI_CONNECTING_INTERVAL 3000
-#define WIFI_CONNECTING_COUNT 3
-#define SERVER_CONNECTING_LENGTH DEFAULT_LENGTH
-#define SERVER_CONNECTING_INTERVAL 3000
-#define SERVER_CONNECTING_COUNT 2
-#define SERVER_SEARCHING_LENGTH 20
-#define SERVER_SEARCHING_INTERVAL 1000
-#define SERVER_SEARCHING_COUNT 1
-#define SHUTDOWN_LENGTH 150
-#define SHUTDOWN_INTERVAL 150
-#define SHUTDOWN_COUNT 1
-
 #define ENABLE_LEDC true
 
 namespace SlimeVR {
-enum LEDStage { OFF, ON, GAP, INTERVAL, RAMP, RAMP_CONTINUOUS };
-
 class LEDManager {
 public:
+	// action for one status (ms, %)
+	struct Pattern {
+		enum class Kind : uint8_t { Off, Blink, Breathe, Hold };
+		Kind kind;
+		uint16_t onMillis;  // Blink: length of one flash
+		uint16_t gapMillis;  // Blink: dark time between flashes in a group
+		uint16_t intervalMillis;  // Blink: dark time between groups
+		uint8_t flashes;  // Blink: flashes in a group
+		uint8_t lowLevel;  // Breathe: dimmest point
+		uint8_t highLevel;  // Breathe: brightest point. Hold: the level held
+		uint16_t rampMillis;  // Breathe: time from low to high. Hold: fade-in time
+	};
+
 	void setup();
 
 	/*!
@@ -70,15 +57,12 @@ public:
 	 *  @brief Turns the LED off
 	 */
 	void off();
-#if ESP32 && ENABLE_LEDC
+
+	/*!
+	 *  @brief Sets the LED level, 0 to 100 percent
+	 */
 	void setBrightness(float percent);
-	void setBrightness(unsigned int brightness);
-	void setRamp(float startPercent, float endPercent, unsigned long ms);
-	void
-	setRamp(unsigned int startBrightness, unsigned int endBrightness, unsigned long ms);
-	void rampFromCurrent(float endPercent, unsigned long ms);
-	void rampFromCurrent(unsigned int endBrightness, unsigned long ms);
-#endif
+
 	/*!
 	 *  @brief Blink the LED for [time]ms. *Can* cause lag
 	 *  @param time Amount of ms to turn the LED on
@@ -96,24 +80,19 @@ public:
 	void update();
 
 private:
-	uint8_t m_CurrentCount = 0;
-	unsigned long m_Timer = 0;
-	LEDStage m_CurrentStage = OFF;
+	const Pattern& selectPattern() const;
+	float levelAt(const Pattern& pattern, unsigned long elapsed) const;
+
+	const Pattern* m_ActivePattern = nullptr;
+	unsigned long m_PatternStart = 0;
+	float m_LevelAtPatternStart = 0.0f;
+	float m_Level = -1.0f;
 	unsigned long m_LastUpdate = millis();
 
 	uint8_t m_Pin = LED_PIN;
 	bool m_Enabled = m_Pin >= 0 && m_Pin < LED_PIN_NONE;
 	bool m_On = LED_INVERTED ? LOW : HIGH;
 	bool m_Off = !m_On;
-
-#if ESP32 && ENABLE_LEDC
-	int m_ledcFrequency = LEDC_FREQ_LED;
-	uint8_t m_ledcBits = LEDC_BITS_LED;
-	int m_rampDifference;
-	unsigned int m_CurrentBrightness;
-	unsigned int m_rampStartBrightness;
-	unsigned int m_rampEndBrightness;
-#endif
 
 	Logging::Logger m_Logger = Logging::Logger("LEDManager");
 };

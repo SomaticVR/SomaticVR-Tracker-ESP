@@ -26,15 +26,41 @@
 #include "../GlobalVars.h"
 #include "Status.h"
 
-#define LED_RAMP_MILLIS 50
-#define LEDC_MAX ((1u << m_ledcBits) - 1)
-#define MAX_BRIGHTNESS 0.10f  // in percent
-
 namespace SlimeVR {
+namespace {
+using Pattern = LEDManager::Pattern;
+using Kind = LEDManager::Pattern::Kind;
+
+constexpr unsigned long updateIntervalMillis = 10;
+// limit max brightness
+constexpr float fullLevelDuty = 0.10f;
+
+struct StatusPattern {
+	Status::Status status;
+	Pattern pattern;
+};
+constexpr StatusPattern statusPatterns[] = {
+	//                                kind           on   gap  interval n  low high ramp
+	{Status::SHUTDOWN,               {Kind::Blink,   150, 500,   150,   1,   0, 100,    0}},
+	{Status::BATTERY_CHARGE_COMPLETE,{Kind::Hold,      0,   0,     0,   0,   0,  50, 1000}},
+	{Status::BATTERY_CHARGING,       {Kind::Breathe,   0,   0,     0,   0,  10, 100, 2000}},
+	{Status::LOW_BATTERY,            {Kind::Blink,   300, 500,   300,   1,   0, 100,    0}},
+	{Status::IMU_ERROR,              {Kind::Blink,   300, 500,  1000,   5,   0, 100,    0}},
+	{Status::WIFI_CONNECTING,        {Kind::Blink,   300, 500,  3000,   3,   0, 100,    0}},
+	{Status::SERVER_CONNECTING,      {Kind::Blink,   300, 500,  3000,   2,   0, 100,    0}},
+};
+#if defined(LED_INTERVAL_STANDBY) && LED_INTERVAL_STANDBY > 0
+constexpr Pattern idlePattern
+	= {Kind::Blink, 300, 500, LED_INTERVAL_STANDBY, 1, 0, 100, 0};
+#else
+constexpr Pattern idlePattern = {Kind::Off, 0, 0, 0, 0, 0, 0, 0};
+#endif
+}  // namespace
+
 void LEDManager::setup() {
 	if (m_Enabled) {
 #if ESP32 && ENABLE_LEDC
-		ledcAttach(m_Pin, m_ledcFrequency, m_ledcBits);  // define the PWM Setup
+		ledcAttach(m_Pin, LEDC_FREQ_LED, LEDC_BITS_LED);
 		ledcOutputInvert(m_Pin, LED_INVERTED);
 #else
 		pinMode(m_Pin, OUTPUT);
@@ -45,24 +71,22 @@ void LEDManager::setup() {
 	update();
 }
 
-void LEDManager::on() {
-	if (m_Enabled) {
-#if ESP32 && ENABLE_LEDC
-		setBrightness((unsigned int)LEDC_MAX);
-#else
-		digitalWrite(m_Pin, m_On);
-#endif
-	}
-}
+void LEDManager::on() { setBrightness(100.0f); }
 
-void LEDManager::off() {
-	if (m_Enabled) {
-#if ESP32 && ENABLE_LEDC
-		setBrightness((unsigned int)0);
-#else
-		digitalWrite(m_Pin, m_Off);
-#endif
+void LEDManager::off() { setBrightness(0.0f); }
+
+void LEDManager::setBrightness(float percent) {
+	percent = constrain(percent, 0.0f, 100.0f);
+	if (!m_Enabled || percent == m_Level) {
+		return;
 	}
+	m_Level = percent;
+#if ESP32 && ENABLE_LEDC
+	const uint32_t dutyRange = (1u << LEDC_BITS_LED) - 1;
+	ledcWrite(m_Pin, static_cast<uint32_t>(percent / 100.0f * fullLevelDuty * dutyRange));
+#else
+	digitalWrite(m_Pin, percent > 0.0f ? m_On : m_Off);
+#endif
 }
 
 void LEDManager::blink(unsigned long time) {
@@ -78,305 +102,68 @@ void LEDManager::pattern(unsigned long timeon, unsigned long timeoff, int times)
 	}
 }
 
-#if ESP32 && ENABLE_LEDC
-void LEDManager::setBrightness(float percent) {
-	setBrightness((unsigned int)(percent / 100.0f * LEDC_MAX));
-}
-
-void LEDManager::setBrightness(unsigned int brightness) {
-	if (brightness > LEDC_MAX) {
-		brightness = LEDC_MAX;
+const LEDManager::Pattern& LEDManager::selectPattern() const {
+	for (const auto& entry : statusPatterns) {
+		if (statusManager.hasStatus(entry.status)) {
+			return entry.pattern;
+		}
 	}
-	if (brightness == m_CurrentBrightness) {
-		return;
+	return idlePattern;
+}
+
+float LEDManager::levelAt(const Pattern& pattern, unsigned long elapsed) const {
+	switch (pattern.kind) {
+		case Kind::Blink: {
+			const unsigned long flashSlot = pattern.onMillis + pattern.gapMillis;
+			const unsigned long cycle = pattern.flashes * flashSlot - pattern.gapMillis
+									  + pattern.intervalMillis;
+			const unsigned long position = elapsed % cycle;
+			const bool inGroup = position < pattern.flashes * flashSlot;
+			return inGroup && position % flashSlot < pattern.onMillis ? 100.0f : 0.0f;
+		}
+		case Kind::Breathe: {
+			// matches prior level to prevent jump
+			const float span = pattern.highLevel - pattern.lowLevel;
+			const float entry
+				= constrain((m_LevelAtPatternStart - pattern.lowLevel) / span, 0.0f, 1.0f);
+			const unsigned long offset
+				= static_cast<unsigned long>(entry * pattern.rampMillis);
+			const unsigned long position = (elapsed + offset) % (2ul * pattern.rampMillis);
+			const float phase = position < pattern.rampMillis
+								  ? static_cast<float>(position) / pattern.rampMillis
+								  : 2.0f - static_cast<float>(position) / pattern.rampMillis;
+			return pattern.lowLevel + span * phase;
+		}
+		case Kind::Hold: {
+			if (elapsed >= pattern.rampMillis) {
+				return pattern.highLevel;
+			}
+			const float progress = static_cast<float>(elapsed) / pattern.rampMillis;
+			return m_LevelAtPatternStart
+				 + (pattern.highLevel - m_LevelAtPatternStart) * progress;
+		}
+		case Kind::Off:
+		default:
+			return 0.0f;
 	}
-	m_CurrentBrightness = brightness;
-	m_Logger.trace("Brightness set to %d. max is %d", brightness, LEDC_MAX);
-	ledcWrite(m_Pin, brightness * MAX_BRIGHTNESS);
 }
-
-void LEDManager::setRamp(float startPercent, float endPercent, unsigned long ms) {
-	m_CurrentStage = RAMP;
-	setRamp(
-		(unsigned int)(startPercent / 100.0f * LEDC_MAX),
-		(unsigned int)(endPercent / 100.0f * LEDC_MAX),
-		ms
-	);
-}
-
-void LEDManager::setRamp(
-	unsigned int startBrightness,
-	unsigned int endBrightness,
-	unsigned long ms
-) {
-	m_CurrentStage = RAMP;
-	m_rampStartBrightness = startBrightness;
-	m_rampEndBrightness = endBrightness;
-	m_rampDifference = ((int)m_rampEndBrightness - (int)m_rampStartBrightness)
-					 / (ms / LED_RAMP_MILLIS);
-	if (m_rampDifference > m_rampEndBrightness) {
-		m_rampDifference = m_rampEndBrightness;
-	}
-	m_Logger.trace(
-		"Ramp Start: %d, end: %d, ramp: %d",
-		startBrightness,
-		endBrightness,
-		m_rampDifference
-	);
-	setBrightness(m_rampStartBrightness);
-}
-
-void LEDManager::rampFromCurrent(float endPercent, unsigned long ms) {
-	rampFromCurrent((unsigned int)(endPercent / 100.0f * LEDC_MAX), ms);
-}
-
-void LEDManager::rampFromCurrent(unsigned int endBrightness, unsigned long ms) {
-	setRamp(m_CurrentBrightness, endBrightness, ms);
-}
-#endif
 
 void LEDManager::update() {
-	unsigned long time = millis();
-	unsigned long diff = time - m_LastUpdate;
+	const unsigned long time = millis();
 
 	// Don't tick the LEDManager *too* often
-	if (diff < 10) {
+	if (time - m_LastUpdate < updateIntervalMillis) {
 		return;
 	}
-
 	m_LastUpdate = time;
 
-	unsigned int length = 0;
-	unsigned int count = 0;
-
-	if (statusManager.hasStatus(Status::SHUTDOWN)) {
-		count = SHUTDOWN_COUNT;
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-				length = SHUTDOWN_LENGTH;
-				break;
-			case GAP:
-				length = DEFAULT_GAP;
-				break;
-			case INTERVAL:
-				length = SHUTDOWN_INTERVAL;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-			case RAMP_CONTINUOUS:
-				m_CurrentStage = RAMP;
-				rampFromCurrent(0.0f, 1000);
-				break;
-#endif
-		}
-	} else if (statusManager.hasStatus(Status::BATTERY_CHARGE_COMPLETE)) {
-		// m_Logger.info("Battery Charge Complete: %d", m_CurrentStage);
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-			case INTERVAL:
-			case RAMP:
-			case RAMP_CONTINUOUS:
-#if ESP32 && ENABLE_LEDC
-				rampFromCurrent(50.0f, 1000);
-				length = LED_RAMP_MILLIS;
-#endif
-				break;
-		}
-	} else if (statusManager.hasStatus(Status::BATTERY_CHARGING)) {
-		// m_Logger.info("Battery Charging: %d", m_CurrentStage);
-#if ESP32 && ENABLE_LEDC
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-			case INTERVAL:
-				setRamp(10.0f, 100.0f, 2000);
-				length = LED_RAMP_MILLIS;
-			case RAMP:
-				m_CurrentStage = RAMP_CONTINUOUS;
-			case RAMP_CONTINUOUS:
-				length = LED_RAMP_MILLIS;
-				break;
-		}
-#endif
-	} else if (statusManager.hasStatus(Status::LOW_BATTERY)) {
-		count = LOW_BATTERY_COUNT;
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-				length = LOW_BATTERY_LENGTH;
-				break;
-			case GAP:
-				length = DEFAULT_GAP;
-				break;
-			case INTERVAL:
-				length = LOW_BATTERY_INTERVAL;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-			case RAMP_CONTINUOUS:
-				m_CurrentStage = RAMP;
-				rampFromCurrent(0.0f, 1000);
-				break;
-#endif
-		}
-	} else if (statusManager.hasStatus(Status::IMU_ERROR)) {
-		count = IMU_ERROR_COUNT;
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-				length = IMU_ERROR_LENGTH;
-				break;
-			case GAP:
-				length = DEFAULT_GAP;
-				break;
-			case INTERVAL:
-				length = IMU_ERROR_INTERVAL;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-			case RAMP_CONTINUOUS:
-				m_CurrentStage = RAMP;
-				rampFromCurrent(0.0f, 1000);
-				break;
-#endif
-		}
-	} else if (statusManager.hasStatus(Status::WIFI_CONNECTING)) {
-		count = WIFI_CONNECTING_COUNT;
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-				length = WIFI_CONNECTING_LENGTH;
-				break;
-			case GAP:
-				length = DEFAULT_GAP;
-				break;
-			case INTERVAL:
-				length = WIFI_CONNECTING_INTERVAL;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-			case RAMP_CONTINUOUS:
-				m_CurrentStage = RAMP;
-				rampFromCurrent(0.0f, 1000);
-				break;
-#endif
-		}
-	} else if (statusManager.hasStatus(Status::SERVER_CONNECTING)) {
-		count = SERVER_CONNECTING_COUNT;
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-				length = SERVER_CONNECTING_LENGTH;
-				break;
-			case GAP:
-				length = DEFAULT_GAP;
-				break;
-			case INTERVAL:
-				length = SERVER_CONNECTING_INTERVAL;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-			case RAMP_CONTINUOUS:
-				m_CurrentStage = RAMP;
-				rampFromCurrent(0.0f, 1000);
-				break;
-#endif
-		}
-	} else {
-#if defined(LED_INTERVAL_STANDBY) && LED_INTERVAL_STANDBY > 0
-		count = 1;
-		switch (m_CurrentStage) {
-			case ON:
-			case OFF:
-				length = STANDBY_LENGTH;
-				break;
-			case GAP:
-				length = DEFAULT_GAP;
-				break;
-			case INTERVAL:
-				length = LED_INTERVAL_STANDBY;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-			case RAMP_CONTINUOUS:
-				m_CurrentStage = RAMP;
-				rampFromCurrent(0.0f, 1000);
-				break;
-#endif
-		}
-#else
-		return;
-#endif
+	const Pattern& pattern = selectPattern();
+	if (&pattern != m_ActivePattern) {
+		m_ActivePattern = &pattern;
+		m_PatternStart = time;
+		m_LevelAtPatternStart = max(m_Level, 0.0f);
 	}
 
-	if (m_CurrentStage == OFF || m_Timer + diff >= length) {
-		m_Timer = 0;
-		// Advance stage
-		switch (m_CurrentStage) {
-			case OFF:
-				on();
-				m_CurrentStage = ON;
-				m_CurrentCount = 0;
-				break;
-			case ON:
-				off();
-				m_CurrentCount++;
-				if (m_CurrentCount >= count) {
-					m_CurrentCount = 0;
-					m_CurrentStage = INTERVAL;
-				} else {
-					m_CurrentStage = GAP;
-				}
-				break;
-			case GAP:
-			case INTERVAL:
-				on();
-				m_CurrentStage = ON;
-				break;
-#if ESP32 && ENABLE_LEDC
-			case RAMP:
-				m_Logger.trace(
-					"RAMP: %d, %d, %d, %d",
-					m_CurrentBrightness,
-					m_rampDifference,
-					m_rampStartBrightness,
-					m_rampEndBrightness
-				);
-				setBrightness(m_CurrentBrightness + m_rampDifference);
-				if (((m_rampDifference > 0)
-					 && (m_CurrentBrightness >= m_rampEndBrightness))
-					|| ((m_rampDifference < 0)
-						&& (m_CurrentBrightness <= -m_rampDifference))
-					|| (m_rampDifference == 0)) {
-					m_CurrentStage = (m_CurrentBrightness > 0) ? ON : OFF;
-				}
-				break;
-			case RAMP_CONTINUOUS:
-				m_Logger.trace(
-					"RAMP CONT: %d, %d, %d, %d",
-					m_CurrentBrightness,
-					m_rampDifference,
-					m_rampStartBrightness,
-					m_rampEndBrightness
-				);
-				setBrightness(m_CurrentBrightness + m_rampDifference);
-				if (((m_rampDifference > 0)
-					 && (m_CurrentBrightness >= m_rampEndBrightness))
-					|| ((m_rampDifference < 0)
-						&& (m_CurrentBrightness <= -m_rampDifference))
-					|| (m_rampDifference == 0)) {
-					unsigned int temp = m_rampStartBrightness;
-					m_rampStartBrightness = m_rampEndBrightness;
-					m_rampEndBrightness = temp;
-					m_rampDifference = -m_rampDifference;
-				}
-				break;
-#endif
-		}
-	} else {
-		m_Timer += diff;
-	}
+	setBrightness(levelAt(pattern, time - m_PatternStart));
 }
 }  // namespace SlimeVR
